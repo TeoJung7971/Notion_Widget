@@ -5,6 +5,7 @@ from notion_widget import (
     NotionClient,
     clamp_zoom,
     normalize_notion_id,
+    notion_text_style,
     page_title,
     rich_text_plain,
     scaled_font_size,
@@ -44,6 +45,36 @@ class WidgetHelpersTest(unittest.TestCase):
     def test_font_sizes_are_recomputed_for_zoom(self):
         self.assertEqual(scaled_font_size(10, 150), 15)
         self.assertEqual(scaled_font_size(9, 60), 5)
+
+    def test_notion_rich_text_annotations(self):
+        item = {
+            "plain_text": "Styled",
+            "href": "https://example.com",
+            "annotations": {
+                "bold": True,
+                "italic": True,
+                "strikethrough": True,
+                "underline": True,
+                "code": False,
+                "color": "yellow_background",
+            },
+        }
+        self.assertEqual(
+            notion_text_style(item),
+            {
+                "bold": True,
+                "italic": True,
+                "strikethrough": True,
+                "underline": True,
+                "code": False,
+                "color": "yellow_background",
+                "href": "https://example.com",
+            },
+        )
+
+    def test_block_color_is_inherited_by_default_text(self):
+        item = {"plain_text": "Red", "annotations": {"color": "default"}}
+        self.assertEqual(notion_text_style(item, "red")["color"], "red")
 
 
 class FakeNotionClient(NotionClient):

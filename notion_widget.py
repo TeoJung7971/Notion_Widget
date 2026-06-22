@@ -30,6 +30,28 @@ WIDGET_BG = "#FFFEFB"
 MIN_ZOOM = 60
 MAX_ZOOM = 200
 ZOOM_STEP = 10
+NOTION_FOREGROUND_COLORS = {
+    "gray": "#787774",
+    "brown": "#9F6B53",
+    "orange": "#D9730D",
+    "yellow": "#CB912F",
+    "green": "#448361",
+    "blue": "#337EA9",
+    "purple": "#9065B0",
+    "pink": "#C14C8A",
+    "red": "#D44C47",
+}
+NOTION_BACKGROUND_COLORS = {
+    "gray_background": "#E3E2E0",
+    "brown_background": "#EEE0DA",
+    "orange_background": "#FADEC9",
+    "yellow_background": "#FDECC8",
+    "green_background": "#DBEDDB",
+    "blue_background": "#DDEBF1",
+    "purple_background": "#E8DEEE",
+    "pink_background": "#F5E0E9",
+    "red_background": "#FFE2DD",
+}
 
 
 def enable_high_dpi_awareness() -> None:
@@ -72,11 +94,31 @@ def rich_text_plain(items: list[dict[str, Any]] | None) -> str:
     return "".join(item.get("plain_text", "") for item in (items or []))
 
 
-def page_title(page: dict[str, Any]) -> str:
+def notion_text_style(item: dict[str, Any], inherited_color: str = "default") -> dict[str, Any]:
+    annotations = item.get("annotations", {}) or {}
+    color = annotations.get("color", "default")
+    if color == "default":
+        color = inherited_color or "default"
+    return {
+        "bold": bool(annotations.get("bold")),
+        "italic": bool(annotations.get("italic")),
+        "strikethrough": bool(annotations.get("strikethrough")),
+        "underline": bool(annotations.get("underline")),
+        "code": bool(annotations.get("code")),
+        "color": color,
+        "href": item.get("href"),
+    }
+
+
+def page_title_rich_text(page: dict[str, Any]) -> list[dict[str, Any]]:
     for prop in page.get("properties", {}).values():
         if prop.get("type") == "title":
-            return rich_text_plain(prop.get("title")) or "Untitled"
-    return "Untitled"
+            return prop.get("title", [])
+    return []
+
+
+def page_title(page: dict[str, Any]) -> str:
+    return rich_text_plain(page_title_rich_text(page)) or "Untitled"
 
 
 class DATA_BLOB(ctypes.Structure):
@@ -381,6 +423,11 @@ class WeeklyWidget:
         self.resize_origin: tuple[int, int, int, int, int, int, str] | None = None
         self._closing = False
         self.zoom_percent = clamp_zoom(self.config.zoom_percent)
+        self.annotation_fonts: dict[tuple[Any, ...], tkfont.Font] = {}
+        self.annotation_font_sizes: dict[tuple[Any, ...], int] = {}
+        self.annotation_tags: dict[tuple[Any, ...], str] = {}
+        self.toggle_states: dict[str, bool] = {}
+        self.toggle_ranges: dict[str, tuple[str, str]] = {}
 
         self._create_fonts()
         self._build_ui()
@@ -540,6 +587,81 @@ class WeeklyWidget:
         self.text.tag_configure("code", font=self.fonts["code"], background="#ebe8e4", lmargin1=8, lmargin2=8)
         self.text.tag_configure("link", foreground="#2f6f9f", underline=True)
 
+    def _annotation_tag(
+        self,
+        item: dict[str, Any],
+        role: str = "body",
+        inherited_color: str = "default",
+    ) -> str | None:
+        style = notion_text_style(item, inherited_color)
+        has_font_style = style["bold"] or style["italic"] or style["code"]
+        has_decoration = style["strikethrough"] or style["underline"]
+        has_color = style["color"] != "default"
+        if not (has_font_style or has_decoration or has_color or style["href"]):
+            return None
+
+        font_key: tuple[Any, ...] | None = None
+        if has_font_style:
+            family, base_size, base_weight = self.font_specs.get(role, self.font_specs["body"])
+            family = "Consolas" if style["code"] else family
+            weight = "bold" if style["bold"] or base_weight == "bold" else "normal"
+            slant = "italic" if style["italic"] else "roman"
+            font_key = (role, family, base_size, weight, slant)
+            if font_key not in self.annotation_fonts:
+                self.annotation_fonts[font_key] = tkfont.Font(
+                    root=self.root,
+                    family=family,
+                    size=scaled_font_size(base_size, self.zoom_percent),
+                    weight=weight,
+                    slant=slant,
+                )
+                self.annotation_font_sizes[font_key] = base_size
+
+        tag_key = (
+            font_key,
+            style["strikethrough"],
+            style["underline"],
+            style["code"],
+            style["color"],
+            bool(style["href"]),
+        )
+        if tag_key in self.annotation_tags:
+            return self.annotation_tags[tag_key]
+
+        tag_name = f"annotation_{len(self.annotation_tags)}"
+        options: dict[str, Any] = {}
+        if font_key is not None:
+            options["font"] = self.annotation_fonts[font_key]
+        if style["strikethrough"]:
+            options["overstrike"] = True
+        if style["underline"] or style["href"]:
+            options["underline"] = True
+        color = style["color"]
+        if color in NOTION_FOREGROUND_COLORS:
+            options["foreground"] = NOTION_FOREGROUND_COLORS[color]
+        elif color in NOTION_BACKGROUND_COLORS:
+            options["background"] = NOTION_BACKGROUND_COLORS[color]
+        elif style["href"]:
+            options["foreground"] = "#337EA9"
+        if style["code"] and color not in NOTION_BACKGROUND_COLORS:
+            options["background"] = "#EDECE9"
+        self.text.tag_configure(tag_name, **options)
+        self.annotation_tags[tag_key] = tag_name
+        return tag_name
+
+    def _insert_rich_text(
+        self,
+        items: list[dict[str, Any]] | None,
+        role: str = "body",
+        base_tags: tuple[str, ...] = (),
+        inherited_color: str = "default",
+    ) -> None:
+        for item in items or []:
+            content = item.get("plain_text", "")
+            annotation_tag = self._annotation_tag(item, role, inherited_color)
+            tags = base_tags + ((annotation_tag,) if annotation_tag else ())
+            self.text.insert("end", content, tags)
+
     def _bind_window_actions(self) -> None:
         for widget in (self.header, self.title_label):
             widget.bind("<ButtonPress-1>", self._start_drag)
@@ -565,6 +687,8 @@ class WeeklyWidget:
         self.config.zoom_percent = new_zoom
         for name, (_, base_size, _) in self.font_specs.items():
             self.fonts[name].configure(size=scaled_font_size(base_size, new_zoom))
+        for key, font in self.annotation_fonts.items():
+            font.configure(size=scaled_font_size(self.annotation_font_sizes[key], new_zoom))
         self._configure_tags()
         self.status_label.configure(text=f"확대 {new_zoom}%")
         self._schedule_geometry_save()
@@ -712,9 +836,16 @@ class WeeklyWidget:
     def _render(self, page: dict[str, Any], blocks: list[dict[str, Any]]) -> None:
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
+        self.toggle_states.clear()
+        self.toggle_ranges.clear()
         title = page_title(page)
         self.title_label.configure(text=title)
-        self.text.insert("end", title + "\n", "page_title")
+        title_items = page_title_rich_text(page)
+        if title_items:
+            self._insert_rich_text(title_items, "page_title", ("page_title",))
+        else:
+            self.text.insert("end", title, "page_title")
+        self.text.insert("end", "\n", "page_title")
         created = page.get("created_time", "")
         if created:
             self.text.insert("end", created[:10] + "\n\n", "muted")
@@ -726,11 +857,23 @@ class WeeklyWidget:
         for block in blocks:
             block_type = block.get("type", "unsupported")
             data = block.get(block_type, {}) or {}
-            text = rich_text_plain(data.get("rich_text"))
             indent = "    " * depth
+            rich_text = data.get("rich_text")
+            text = rich_text_plain(rich_text)
+            block_color = data.get("color", "default")
+            children = block.get("_children", [])
+            is_toggle = block_type == "toggle" or (
+                block_type in {"heading_1", "heading_2", "heading_3"}
+                and bool(data.get("is_toggleable"))
+            )
+
+            if is_toggle:
+                self._render_toggle_block(block, data, depth, block_type, children)
+                continue
 
             if block_type in {"heading_1", "heading_2", "heading_3"}:
-                self.text.insert("end", text + "\n", block_type)
+                self._insert_rich_text(rich_text, block_type, (block_type,), block_color)
+                self.text.insert("end", "\n", block_type)
             elif block_type == "to_do":
                 self.text.insert("end", indent)
                 checked = tk.BooleanVar(value=bool(data.get("checked")))
@@ -746,20 +889,29 @@ class WeeklyWidget:
                     pady=0,
                 )
                 self.text.window_create("end", window=checkbox, padx=2)
-                self.text.insert("end", " " + text + "\n")
+                self.text.insert("end", " ")
+                self._insert_rich_text(rich_text, "body", (), block_color)
+                self.text.insert("end", "\n")
             elif block_type == "bulleted_list_item":
-                self.text.insert("end", f"{indent}• {text}\n")
+                self.text.insert("end", f"{indent}• ")
+                self._insert_rich_text(rich_text, "body", (), block_color)
+                self.text.insert("end", "\n")
             elif block_type == "numbered_list_item":
-                self.text.insert("end", f"{indent}• {text}\n")
-            elif block_type == "toggle":
-                self.text.insert("end", f"{indent}▸ {text}\n")
+                self.text.insert("end", f"{indent}• ")
+                self._insert_rich_text(rich_text, "body", (), block_color)
+                self.text.insert("end", "\n")
             elif block_type == "quote":
-                self.text.insert("end", f"{indent}│ {text}\n", "quote")
+                self.text.insert("end", f"{indent}│ ", "quote")
+                self._insert_rich_text(rich_text, "body", ("quote",), block_color)
+                self.text.insert("end", "\n", "quote")
             elif block_type == "callout":
                 icon = data.get("icon", {}).get("emoji", "◆")
-                self.text.insert("end", f"{indent}{icon} {text}\n")
+                self.text.insert("end", f"{indent}{icon} ")
+                self._insert_rich_text(rich_text, "body", (), block_color)
+                self.text.insert("end", "\n")
             elif block_type == "code":
-                self.text.insert("end", text + "\n", "code")
+                self._insert_rich_text(rich_text, "code", ("code",), block_color)
+                self.text.insert("end", "\n", "code")
             elif block_type == "divider":
                 self.text.insert("end", "────────────\n", "muted")
             elif block_type == "child_page":
@@ -770,13 +922,69 @@ class WeeklyWidget:
                 image_data = data.get(data.get("type", "external"), {})
                 self.text.insert("end", f"{indent}[이미지] {image_data.get('url', '')}\n", "link")
             elif text:
-                self.text.insert("end", f"{indent}{text}\n")
+                self.text.insert("end", indent)
+                self._insert_rich_text(rich_text, "body", (), block_color)
+                self.text.insert("end", "\n")
             elif block_type == "paragraph":
                 self.text.insert("end", "\n")
 
-            children = block.get("_children", [])
             if children:
                 self._render_blocks(children, depth + (1 if block_type not in {"column_list", "column"} else 0))
+
+    def _render_toggle_block(
+        self,
+        block: dict[str, Any],
+        data: dict[str, Any],
+        depth: int,
+        block_type: str,
+        children: list[dict[str, Any]],
+    ) -> None:
+        role = block_type if block_type in {"heading_1", "heading_2", "heading_3"} else "body"
+        base_tags = (block_type,) if role != "body" else ()
+        block_color = data.get("color", "default")
+        toggle_tag = "toggle_" + re.sub(r"[^a-zA-Z0-9_]", "_", block.get("id", str(len(self.toggle_states))))
+
+        self.text.insert("end", "    " * depth, base_tags)
+        button = tk.Button(
+            self.text,
+            text="▸",
+            width=2,
+            font=self.fonts[role],
+            relief="flat",
+            bd=0,
+            padx=0,
+            pady=0,
+            bg=self.BG,
+            activebackground="#EDEBE7",
+            fg=self.FG,
+            cursor="hand2",
+        )
+        button.configure(command=lambda tag=toggle_tag, control=button: self._toggle_text_block(tag, control))
+        self.text.window_create("end", window=button, padx=0)
+        self.text.insert("end", " ", base_tags)
+        self._insert_rich_text(data.get("rich_text"), role, base_tags, block_color)
+        self.text.insert("end", "\n", base_tags)
+
+        start = self.text.index("end-1c")
+        if children:
+            self._render_blocks(children, depth + 1)
+        end = self.text.index("end-1c")
+        self.toggle_ranges[toggle_tag] = (start, end)
+        self.toggle_states[toggle_tag] = False
+        if self.text.compare(start, "<", end):
+            self.text.tag_configure(toggle_tag, elide=True)
+            self.text.tag_add(toggle_tag, start, end)
+
+    def _toggle_text_block(self, toggle_tag: str, button: tk.Button) -> None:
+        start, end = self.toggle_ranges[toggle_tag]
+        expanded = self.toggle_states[toggle_tag]
+        if expanded:
+            self.text.tag_add(toggle_tag, start, end)
+            button.configure(text="▸")
+        else:
+            self.text.tag_remove(toggle_tag, start, end)
+            button.configure(text="▾")
+        self.toggle_states[toggle_tag] = not expanded
 
     def _toggle_todo(self, block_id: str, variable: tk.BooleanVar) -> None:
         if not self.client:
