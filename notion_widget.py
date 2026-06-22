@@ -52,6 +52,7 @@ NOTION_BACKGROUND_COLORS = {
     "pink_background": "#F5E0E9",
     "red_background": "#FFE2DD",
 }
+DEFAULT_CALLOUT_BACKGROUND = "#F1F1EF"
 
 
 def enable_high_dpi_awareness() -> None:
@@ -96,6 +97,18 @@ def normalize_notion_id(value: str) -> str:
 
 def rich_text_plain(items: list[dict[str, Any]] | None) -> str:
     return "".join(item.get("plain_text", "") for item in (items or []))
+
+
+def callout_icon(data: dict[str, Any]) -> str:
+    icon = data.get("icon")
+    if not isinstance(icon, dict):
+        return ""
+    emoji = icon.get("emoji")
+    return emoji if isinstance(emoji, str) and emoji else ""
+
+
+def callout_background(color: str) -> str:
+    return NOTION_BACKGROUND_COLORS.get(color, DEFAULT_CALLOUT_BACKGROUND)
 
 
 def notion_text_style(item: dict[str, Any], inherited_color: str = "default") -> dict[str, Any]:
@@ -604,6 +617,16 @@ class WeeklyWidget:
         self.text.tag_configure("quote", lmargin1=16, lmargin2=16, foreground="#555451")
         self.text.tag_configure("code", font=self.fonts["code"], background="#ebe8e4", lmargin1=8, lmargin2=8)
         self.text.tag_configure("link", foreground="#2f6f9f", underline=True)
+        for color in ("default", *NOTION_BACKGROUND_COLORS):
+            self.text.tag_configure(
+                f"callout_{color}",
+                background=callout_background(color),
+                lmargin1=round(10 * scale),
+                lmargin2=round(10 * scale),
+                rmargin=round(10 * scale),
+                spacing1=round(3 * scale),
+                spacing3=round(3 * scale),
+            )
 
     def _annotation_tag(
         self,
@@ -933,10 +956,19 @@ class WeeklyWidget:
                 self._insert_rich_text(rich_text, "body", ("quote",), block_color)
                 self.text.insert("end", "\n", "quote")
             elif block_type == "callout":
-                icon = data.get("icon", {}).get("emoji", "◆")
-                self.text.insert("end", f"{indent}{icon} ")
-                self._insert_rich_text(rich_text, "body", (), block_color)
-                self.text.insert("end", "\n")
+                callout_start = self.text.index("end-1c")
+                icon = callout_icon(data)
+                callout_color = block_color if block_color in NOTION_BACKGROUND_COLORS else "default"
+                callout_tag = f"callout_{callout_color}"
+                prefix = f"{indent}{icon} " if icon else indent
+                self.text.insert("end", prefix, callout_tag)
+                self._insert_rich_text(rich_text, "body", (callout_tag,), block_color)
+                self.text.insert("end", "\n", callout_tag)
+                if children:
+                    self._render_blocks(children, depth, toggle_depth)
+                callout_end = self.text.index("end-1c")
+                self.text.tag_add(callout_tag, callout_start, callout_end)
+                continue
             elif block_type == "code":
                 self._insert_rich_text(rich_text, "code", ("code",), block_color)
                 self.text.insert("end", "\n", "code")

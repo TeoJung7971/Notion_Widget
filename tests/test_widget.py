@@ -5,6 +5,8 @@ from notion_widget import (
     NotionApiError,
     NotionClient,
     WeeklyWidget,
+    callout_background,
+    callout_icon,
     clamp_zoom,
     normalize_notion_id,
     notion_text_style,
@@ -31,6 +33,16 @@ class WidgetHelpersTest(unittest.TestCase):
 
     def test_rich_text_plain(self):
         self.assertEqual(rich_text_plain([{"plain_text": "Hello"}, {"plain_text": " world"}]), "Hello world")
+
+    def test_callout_without_icon_has_no_fallback_symbol(self):
+        self.assertEqual(callout_icon({"icon": None}), "")
+
+    def test_callout_uses_emoji_icon(self):
+        self.assertEqual(callout_icon({"icon": {"type": "emoji", "emoji": "💡"}}), "💡")
+
+    def test_callout_uses_notion_background_color(self):
+        self.assertEqual(callout_background("yellow_background"), "#FDECC8")
+        self.assertEqual(callout_background("default"), "#F1F1EF")
 
     def test_page_title(self):
         page = {
@@ -83,6 +95,103 @@ class WidgetHelpersTest(unittest.TestCase):
     def test_block_color_is_inherited_by_default_text(self):
         item = {"plain_text": "Red", "annotations": {"color": "default"}}
         self.assertEqual(notion_text_style(item, "red")["color"], "red")
+
+
+class FakeText:
+    def __init__(self):
+        self.inserts = []
+        self.tagged_ranges = []
+
+    def insert(self, index, content, tags=()):
+        self.inserts.append((content, tags))
+
+    def index(self, index):
+        return str(sum(len(content) for content, _ in self.inserts))
+
+    def tag_add(self, tag, start, end):
+        self.tagged_ranges.append((tag, start, end))
+
+
+class CalloutRenderTest(unittest.TestCase):
+    def test_callout_multiline_text_without_icon_has_no_first_line_indent(self):
+        text = FakeText()
+        widget = SimpleNamespace(text=text)
+
+        def insert_rich_text(items, role="body", base_tags=(), inherited_color="default"):
+            for item in items or []:
+                text.insert("end", item.get("plain_text", ""), base_tags)
+
+        widget._insert_rich_text = insert_rich_text
+        widget._render_toggle_block = lambda *args: None
+        widget._render_blocks = lambda blocks, depth, toggle_depth: WeeklyWidget._render_blocks(
+            widget, blocks, depth, toggle_depth
+        )
+
+        widget._render_blocks(
+            [
+                {
+                    "id": "callout-id",
+                    "type": "callout",
+                    "callout": {
+                        "icon": None,
+                        "color": "yellow_background",
+                        "rich_text": [{"plain_text": "First sentence\nSecond sentence"}],
+                    },
+                }
+            ],
+            0,
+            0,
+        )
+
+        self.assertEqual(
+            "".join(content for content, _ in text.inserts),
+            "First sentence\nSecond sentence\n",
+        )
+        self.assertTrue(all(tags == "callout_yellow_background" or tags == ("callout_yellow_background",) for _, tags in text.inserts))
+        self.assertEqual(text.tagged_ranges, [("callout_yellow_background", "0", "31")])
+
+    def test_callout_child_paragraph_keeps_same_alignment_and_background(self):
+        text = FakeText()
+        widget = SimpleNamespace(text=text)
+
+        def insert_rich_text(items, role="body", base_tags=(), inherited_color="default"):
+            for item in items or []:
+                text.insert("end", item.get("plain_text", ""), base_tags)
+
+        widget._insert_rich_text = insert_rich_text
+        widget._render_toggle_block = lambda *args: None
+        widget._render_blocks = lambda blocks, depth, toggle_depth: WeeklyWidget._render_blocks(
+            widget, blocks, depth, toggle_depth
+        )
+
+        widget._render_blocks(
+            [
+                {
+                    "id": "callout-id",
+                    "type": "callout",
+                    "callout": {
+                        "icon": None,
+                        "color": "yellow_background",
+                        "rich_text": [{"plain_text": "First sentence"}],
+                    },
+                    "_children": [
+                        {
+                            "id": "paragraph-id",
+                            "type": "paragraph",
+                            "paragraph": {"rich_text": [{"plain_text": "Second sentence"}]},
+                        }
+                    ],
+                }
+            ],
+            0,
+            0,
+        )
+
+        self.assertEqual(
+            "".join(content for content, _ in text.inserts),
+            "First sentence\nSecond sentence\n",
+        )
+        self.assertEqual(text.tagged_ranges, [("callout_yellow_background", "0", "31")])
 
 
 class FakeNotionClient(NotionClient):
