@@ -1,14 +1,17 @@
 import unittest
+from types import SimpleNamespace
 
 from notion_widget import (
     NotionApiError,
     NotionClient,
+    WeeklyWidget,
     clamp_zoom,
     normalize_notion_id,
     notion_text_style,
     page_title,
     rich_text_plain,
     scaled_font_size,
+    toggle_starts_expanded,
 )
 
 
@@ -45,6 +48,11 @@ class WidgetHelpersTest(unittest.TestCase):
     def test_font_sizes_are_recomputed_for_zoom(self):
         self.assertEqual(scaled_font_size(10, 150), 15)
         self.assertEqual(scaled_font_size(9, 60), 5)
+
+    def test_only_top_level_toggles_start_expanded(self):
+        self.assertTrue(toggle_starts_expanded(0))
+        self.assertFalse(toggle_starts_expanded(1))
+        self.assertFalse(toggle_starts_expanded(2))
 
     def test_notion_rich_text_annotations(self):
         item = {
@@ -112,6 +120,49 @@ class NotionClientTest(unittest.TestCase):
 
         client._request = fail_database
         self.assertEqual(client.latest_page()["id"], "page-from-source")
+
+
+class FakeRoot:
+    def __init__(self):
+        self.scheduled = []
+        self.cancelled = []
+
+    def after(self, delay, callback):
+        self.scheduled.append((delay, callback))
+        return "refresh-job"
+
+    def after_cancel(self, job):
+        self.cancelled.append(job)
+
+
+class AutoSyncTest(unittest.TestCase):
+    def make_widget(self, auto_sync, refresh_minutes=5, refresh_job=None):
+        widget = SimpleNamespace(
+            config=SimpleNamespace(auto_sync=auto_sync, refresh_minutes=refresh_minutes),
+            root=FakeRoot(),
+            refresh_job=refresh_job,
+            _closing=False,
+            refresh=lambda: None,
+        )
+        widget._cancel_scheduled_refresh = lambda: WeeklyWidget._cancel_scheduled_refresh(widget)
+        return widget
+
+    def test_auto_sync_off_does_not_schedule_refresh(self):
+        widget = self.make_widget(False, refresh_job="old-job")
+
+        WeeklyWidget._schedule_auto_refresh(widget)
+
+        self.assertEqual(widget.root.cancelled, ["old-job"])
+        self.assertEqual(widget.root.scheduled, [])
+        self.assertIsNone(widget.refresh_job)
+
+    def test_auto_sync_on_schedules_configured_interval(self):
+        widget = self.make_widget(True, refresh_minutes=12)
+
+        WeeklyWidget._schedule_auto_refresh(widget)
+
+        self.assertEqual(widget.root.scheduled[0][0], 12 * 60_000)
+        self.assertEqual(widget.refresh_job, "refresh-job")
 
 
 if __name__ == "__main__":

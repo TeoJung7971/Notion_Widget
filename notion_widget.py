@@ -79,6 +79,10 @@ def scaled_font_size(base_size: int, zoom_percent: int) -> int:
     return max(1, round(base_size * clamp_zoom(zoom_percent) / 100))
 
 
+def toggle_starts_expanded(toggle_depth: int) -> bool:
+    return toggle_depth == 0
+
+
 enable_high_dpi_awareness()
 
 
@@ -167,6 +171,7 @@ class WidgetConfig:
     database_id: str = DEFAULT_DATABASE_ID
     encrypted_token: str = ""
     refresh_minutes: int = 5
+    auto_sync: bool = True
     geometry: str = "440x720+24+80"
     zoom_percent: int = 100
 
@@ -304,12 +309,12 @@ class SettingsDialog(tk.Toplevel):
         self,
         parent: tk.Tk,
         config: WidgetConfig,
-        on_save: Callable[[str, str, int], None],
+        on_save: Callable[[str, str, int, bool], None],
     ) -> None:
         super().__init__(parent)
         self.title("Notion 연결 설정")
-        self.geometry("520x430")
-        self.minsize(480, 400)
+        self.geometry("520x470")
+        self.minsize(480, 440)
         self.configure(bg=WIDGET_BG)
         self.transient(parent)
         self.grab_set()
@@ -360,7 +365,20 @@ class SettingsDialog(tk.Toplevel):
             fill="x", ipady=5, pady=(4, 12)
         )
 
-        tk.Label(panel, text="자동 새로고침 (분)", bg=WIDGET_BG, fg="#292827").pack(anchor="w")
+        self.auto_sync_var = tk.BooleanVar(value=config.auto_sync)
+        tk.Checkbutton(
+            panel,
+            text="자동 동기화",
+            variable=self.auto_sync_var,
+            bg=WIDGET_BG,
+            activebackground=WIDGET_BG,
+            fg="#292827",
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+        ).pack(anchor="w", pady=(0, 8))
+
+        tk.Label(panel, text="동기화 간격 (분)", bg=WIDGET_BG, fg="#292827").pack(anchor="w")
         self.minutes_var = tk.StringVar(value=str(config.refresh_minutes))
         tk.Spinbox(panel, from_=1, to=1440, textvariable=self.minutes_var, width=8).pack(
             anchor="w", pady=(4, 16)
@@ -382,7 +400,7 @@ class SettingsDialog(tk.Toplevel):
                 messagebox.showerror(APP_NAME, "Secret과 올바른 Database ID를 입력해주세요.", parent=self)
                 return
             self.destroy()
-            on_save(token, database_id, minutes)
+            on_save(token, database_id, minutes, self.auto_sync_var.get())
 
         tk.Button(
             actions,
@@ -789,10 +807,11 @@ class WeeklyWidget:
     def open_settings(self) -> None:
         SettingsDialog(self.root, self.config, self._save_settings)
 
-    def _save_settings(self, token: str, database_id: str, minutes: int) -> None:
+    def _save_settings(self, token: str, database_id: str, minutes: int, auto_sync: bool) -> None:
         try:
             self.config.database_id = database_id
             self.config.refresh_minutes = minutes
+            self.config.auto_sync = auto_sync
             self.config.save(token)
         except Exception as exc:
             messagebox.showerror(APP_NAME, f"설정을 저장하지 못했습니다.\n{exc}", parent=self.root)
@@ -800,13 +819,23 @@ class WeeklyWidget:
         self.client = NotionClient(token, database_id)
         self.refresh()
 
+    def _cancel_scheduled_refresh(self) -> None:
+        if self.refresh_job:
+            self.root.after_cancel(self.refresh_job)
+            self.refresh_job = None
+
+    def _schedule_auto_refresh(self) -> None:
+        self._cancel_scheduled_refresh()
+        if self._closing or not self.config.auto_sync:
+            return
+        delay = max(1, self.config.refresh_minutes) * 60_000
+        self.refresh_job = self.root.after(delay, self.refresh)
+
     def refresh(self) -> None:
         if not self.client:
             self.open_settings()
             return
-        if self.refresh_job:
-            self.root.after_cancel(self.refresh_job)
-            self.refresh_job = None
+        self._cancel_scheduled_refresh()
         self.status_label.configure(text="Notion에서 불러오는 중…")
         future = self.executor.submit(self.client.fetch_latest)
 
@@ -822,8 +851,7 @@ class WeeklyWidget:
                 self.status_label.configure(text="동기화 실패")
                 self._show_message(f"Notion을 불러오지 못했습니다.\n\n{exc}")
             finally:
-                delay = max(1, self.config.refresh_minutes) * 60_000
-                self.refresh_job = self.root.after(delay, self.refresh)
+                self._schedule_auto_refresh()
 
         future.add_done_callback(lambda _: self.root.after(0, complete))
 
@@ -849,11 +877,11 @@ class WeeklyWidget:
         created = page.get("created_time", "")
         if created:
             self.text.insert("end", created[:10] + "\n\n", "muted")
-        self._render_blocks(blocks, 0)
+        self._render_blocks(blocks, 0, 0)
         self.text.configure(state="disabled")
         self.text.yview_moveto(0)
 
-    def _render_blocks(self, blocks: list[dict[str, Any]], depth: int) -> None:
+    def _render_blocks(self, blocks: list[dict[str, Any]], depth: int, toggle_depth: int) -> None:
         for block in blocks:
             block_type = block.get("type", "unsupported")
             data = block.get(block_type, {}) or {}
@@ -868,7 +896,7 @@ class WeeklyWidget:
             )
 
             if is_toggle:
-                self._render_toggle_block(block, data, depth, block_type, children)
+                self._render_toggle_block(block, data, depth, toggle_depth, block_type, children)
                 continue
 
             if block_type in {"heading_1", "heading_2", "heading_3"}:
@@ -929,13 +957,18 @@ class WeeklyWidget:
                 self.text.insert("end", "\n")
 
             if children:
-                self._render_blocks(children, depth + (1 if block_type not in {"column_list", "column"} else 0))
+                self._render_blocks(
+                    children,
+                    depth + (1 if block_type not in {"column_list", "column"} else 0),
+                    toggle_depth,
+                )
 
     def _render_toggle_block(
         self,
         block: dict[str, Any],
         data: dict[str, Any],
         depth: int,
+        toggle_depth: int,
         block_type: str,
         children: list[dict[str, Any]],
     ) -> None:
@@ -943,11 +976,12 @@ class WeeklyWidget:
         base_tags = (block_type,) if role != "body" else ()
         block_color = data.get("color", "default")
         toggle_tag = "toggle_" + re.sub(r"[^a-zA-Z0-9_]", "_", block.get("id", str(len(self.toggle_states))))
+        expanded = toggle_starts_expanded(toggle_depth)
 
         self.text.insert("end", "    " * depth, base_tags)
         button = tk.Button(
             self.text,
-            text="▸",
+            text="▾" if expanded else "▸",
             width=2,
             font=self.fonts[role],
             relief="flat",
@@ -967,13 +1001,14 @@ class WeeklyWidget:
 
         start = self.text.index("end-1c")
         if children:
-            self._render_blocks(children, depth + 1)
+            self._render_blocks(children, depth + 1, toggle_depth + 1)
         end = self.text.index("end-1c")
         self.toggle_ranges[toggle_tag] = (start, end)
-        self.toggle_states[toggle_tag] = False
+        self.toggle_states[toggle_tag] = expanded
         if self.text.compare(start, "<", end):
             self.text.tag_configure(toggle_tag, elide=True)
-            self.text.tag_add(toggle_tag, start, end)
+            if not expanded:
+                self.text.tag_add(toggle_tag, start, end)
 
     def _toggle_text_block(self, toggle_tag: str, button: tk.Button) -> None:
         start, end = self.toggle_ranges[toggle_tag]
