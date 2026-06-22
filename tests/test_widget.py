@@ -1,6 +1,14 @@
 import unittest
 
-from notion_widget import NotionApiError, NotionClient, normalize_notion_id, page_title, rich_text_plain
+from notion_widget import (
+    NotionApiError,
+    NotionClient,
+    clamp_zoom,
+    normalize_notion_id,
+    page_title,
+    rich_text_plain,
+    scaled_font_size,
+)
 
 
 class WidgetHelpersTest(unittest.TestCase):
@@ -28,6 +36,14 @@ class WidgetHelpersTest(unittest.TestCase):
             }
         }
         self.assertEqual(page_title(page), "Week 26")
+
+    def test_zoom_is_clamped(self):
+        self.assertEqual(clamp_zoom(20), 60)
+        self.assertEqual(clamp_zoom(240), 200)
+
+    def test_font_sizes_are_recomputed_for_zoom(self):
+        self.assertEqual(scaled_font_size(10, 150), 15)
+        self.assertEqual(scaled_font_size(9, 60), 5)
 
 
 class FakeNotionClient(NotionClient):

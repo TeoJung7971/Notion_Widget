@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import messagebox, ttk
 
 
@@ -25,6 +26,38 @@ NOTION_VERSION = "2025-09-03"
 DEFAULT_DATABASE_ID = "38798bc8caef804ba60ae106d578d3dc"
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / "NotionWeeklyWidget"
 CONFIG_PATH = CONFIG_DIR / "config.json"
+WIDGET_BG = "#FFFEFB"
+MIN_ZOOM = 60
+MAX_ZOOM = 200
+ZOOM_STEP = 10
+
+
+def enable_high_dpi_awareness() -> None:
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except (AttributeError, OSError):
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+
+
+def clamp_zoom(value: int) -> int:
+    return max(MIN_ZOOM, min(MAX_ZOOM, value))
+
+
+def scaled_font_size(base_size: int, zoom_percent: int) -> int:
+    return max(1, round(base_size * clamp_zoom(zoom_percent) / 100))
+
+
+enable_high_dpi_awareness()
 
 
 def normalize_notion_id(value: str) -> str:
@@ -93,6 +126,7 @@ class WidgetConfig:
     encrypted_token: str = ""
     refresh_minutes: int = 5
     geometry: str = "440x720+24+80"
+    zoom_percent: int = 100
 
     @property
     def token(self) -> str:
@@ -234,17 +268,17 @@ class SettingsDialog(tk.Toplevel):
         self.title("Notion 연결 설정")
         self.geometry("520x430")
         self.minsize(480, 400)
-        self.configure(bg="#f7f5f2")
+        self.configure(bg=WIDGET_BG)
         self.transient(parent)
         self.grab_set()
 
-        panel = tk.Frame(self, bg="#f7f5f2", padx=24, pady=20)
+        panel = tk.Frame(self, bg=WIDGET_BG, padx=24, pady=20)
         panel.pack(fill="both", expand=True)
         tk.Label(
             panel,
             text="Notion 연결",
             font=("Malgun Gothic", 18, "bold"),
-            bg="#f7f5f2",
+            bg=WIDGET_BG,
             fg="#292827",
         ).pack(anchor="w")
         tk.Label(
@@ -256,7 +290,7 @@ class SettingsDialog(tk.Toplevel):
             ),
             justify="left",
             wraplength=460,
-            bg="#f7f5f2",
+            bg=WIDGET_BG,
             fg="#6f6e69",
             pady=12,
         ).pack(anchor="w")
@@ -272,25 +306,25 @@ class SettingsDialog(tk.Toplevel):
             pady=6,
         ).pack(anchor="w", pady=(0, 12))
 
-        tk.Label(panel, text="Integration Secret", bg="#f7f5f2", fg="#292827").pack(anchor="w")
+        tk.Label(panel, text="Integration Secret", bg=WIDGET_BG, fg="#292827").pack(anchor="w")
         self.token_var = tk.StringVar(value=config.token)
         tk.Entry(panel, textvariable=self.token_var, show="●", relief="solid", bd=1).pack(
             fill="x", ipady=5, pady=(4, 12)
         )
 
-        tk.Label(panel, text="Database / Data source ID 또는 URL", bg="#f7f5f2", fg="#292827").pack(anchor="w")
+        tk.Label(panel, text="Database / Data source ID 또는 URL", bg=WIDGET_BG, fg="#292827").pack(anchor="w")
         self.database_var = tk.StringVar(value=config.database_id or DEFAULT_DATABASE_ID)
         tk.Entry(panel, textvariable=self.database_var, relief="solid", bd=1).pack(
             fill="x", ipady=5, pady=(4, 12)
         )
 
-        tk.Label(panel, text="자동 새로고침 (분)", bg="#f7f5f2", fg="#292827").pack(anchor="w")
+        tk.Label(panel, text="자동 새로고침 (분)", bg=WIDGET_BG, fg="#292827").pack(anchor="w")
         self.minutes_var = tk.StringVar(value=str(config.refresh_minutes))
         tk.Spinbox(panel, from_=1, to=1440, textvariable=self.minutes_var, width=8).pack(
             anchor="w", pady=(4, 16)
         )
 
-        actions = tk.Frame(panel, bg="#f7f5f2")
+        actions = tk.Frame(panel, bg=WIDGET_BG)
         actions.pack(fill="x")
         tk.Button(actions, text="취소", command=self.destroy, relief="flat", padx=14, pady=7).pack(side="right")
 
@@ -323,7 +357,7 @@ class SettingsDialog(tk.Toplevel):
 
 
 class WeeklyWidget:
-    BG = "#f7f5f2"
+    BG = WIDGET_BG
     FG = "#292827"
     MUTED = "#787774"
     LINE = "#e4e1dd"
@@ -331,9 +365,11 @@ class WeeklyWidget:
     def __init__(self) -> None:
         self.config = WidgetConfig.load()
         self.root = tk.Tk()
+        self._configure_dpi()
         self.root.title(APP_NAME)
         self.root.geometry(self.config.geometry)
         self.root.minsize(320, 360)
+        self.root.resizable(True, True)
         self.root.overrideredirect(True)
         self.root.configure(bg=self.BG)
         self.executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="notion-widget")
@@ -342,29 +378,68 @@ class WeeklyWidget:
         self.refresh_job: str | None = None
         self.save_job: str | None = None
         self.drag_origin: tuple[int, int, int, int] | None = None
-        self.resize_origin: tuple[int, int, int, int] | None = None
+        self.resize_origin: tuple[int, int, int, int, int, int, str] | None = None
         self._closing = False
+        self.zoom_percent = clamp_zoom(self.config.zoom_percent)
 
+        self._create_fonts()
         self._build_ui()
+        self._build_resize_zones()
         self._configure_tags()
         self._bind_window_actions()
         self.root.after(400, self._lower_to_desktop)
         self.root.after(250, self._initial_load)
 
+    def _configure_dpi(self) -> None:
+        dpi = 96
+        if os.name == "nt":
+            try:
+                dpi = ctypes.windll.user32.GetDpiForWindow(self.root.winfo_id()) or 96
+            except (AttributeError, OSError):
+                pass
+        self.root.tk.call("tk", "scaling", dpi / 72.0)
+
+    def _create_fonts(self) -> None:
+        defaults = ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont")
+        for name in defaults:
+            try:
+                tkfont.nametofont(name).configure(family="Malgun Gothic", size=10)
+            except tk.TclError:
+                pass
+        self.font_specs = {
+            "body": ("Malgun Gothic", 10, "normal"),
+            "page_title": ("Malgun Gothic", 18, "bold"),
+            "heading_1": ("Malgun Gothic", 15, "bold"),
+            "heading_2": ("Malgun Gothic", 13, "bold"),
+            "heading_3": ("Malgun Gothic", 11, "bold"),
+            "code": ("Consolas", 9, "normal"),
+            "header": ("Malgun Gothic", 10, "bold"),
+            "status": ("Malgun Gothic", 8, "normal"),
+        }
+        self.fonts = {
+            name: tkfont.Font(
+                root=self.root,
+                family=family,
+                size=scaled_font_size(size, self.zoom_percent),
+                weight=weight,
+            )
+            for name, (family, size, weight) in self.font_specs.items()
+        }
+
     def _build_ui(self) -> None:
-        self.header = tk.Frame(self.root, bg="#efedea", height=50)
+        self.header = tk.Frame(self.root, bg=self.BG, height=50)
         self.header.pack(fill="x")
         self.header.pack_propagate(False)
 
-        title_box = tk.Frame(self.header, bg="#efedea")
+        title_box = tk.Frame(self.header, bg=self.BG)
         title_box.pack(side="left", fill="both", expand=True, padx=(14, 4))
         self.title_label = tk.Label(
             title_box,
             text="Weekly Journal",
             anchor="w",
-            bg="#efedea",
+            bg=self.BG,
             fg=self.FG,
-            font=("Malgun Gothic", 10, "bold"),
+            font=self.fonts["header"],
         )
         self.title_label.pack(fill="both", expand=True)
 
@@ -380,7 +455,7 @@ class WeeklyWidget:
                 command=command,
                 relief="flat",
                 bd=0,
-                bg="#efedea",
+                bg=self.BG,
                 activebackground="#dedbd7",
                 fg=self.FG,
                 width=3,
@@ -402,39 +477,67 @@ class WeeklyWidget:
             padx=20,
             pady=18,
             cursor="arrow",
-            font=("Malgun Gothic", 10),
+            font=self.fonts["body"],
             spacing1=2,
             spacing3=5,
         )
         self.text.pack(fill="both", expand=True)
         self.scrollbar.configure(command=self.text.yview)
 
-        footer = tk.Frame(self.root, bg="#efedea", height=27)
+        footer = tk.Frame(self.root, bg=self.BG, height=27)
         footer.pack(fill="x")
         footer.pack_propagate(False)
         self.status_label = tk.Label(
             footer,
             text="준비 중…",
             anchor="w",
-            bg="#efedea",
+            bg=self.BG,
             fg=self.MUTED,
-            font=("Malgun Gothic", 8),
+            font=self.fonts["status"],
             padx=10,
         )
         self.status_label.pack(side="left", fill="both", expand=True)
         self.resize_handle = tk.Label(
-            footer, text="◢", bg="#efedea", fg="#aaa7a2", cursor="size_nw_se", padx=5
+            footer, text="◢", bg=self.BG, fg="#aaa7a2", cursor="size_nw_se", padx=5
         )
         self.resize_handle.pack(side="right", fill="y")
 
+    def _build_resize_zones(self) -> None:
+        zones = {
+            "n": ({"x": 10, "y": 0, "relwidth": 1, "width": -20, "height": 7}, "sb_v_double_arrow"),
+            "s": ({"x": 10, "rely": 1, "y": -7, "relwidth": 1, "width": -20, "height": 7}, "sb_v_double_arrow"),
+            "w": ({"x": 0, "y": 10, "width": 7, "relheight": 1, "height": -20}, "sb_h_double_arrow"),
+            "e": ({"relx": 1, "x": -7, "y": 10, "width": 7, "relheight": 1, "height": -20}, "sb_h_double_arrow"),
+            "nw": ({"x": 0, "y": 0, "width": 12, "height": 12}, "size_nw_se"),
+            "ne": ({"relx": 1, "x": -12, "y": 0, "width": 12, "height": 12}, "size_ne_sw"),
+            "sw": ({"x": 0, "rely": 1, "y": -12, "width": 12, "height": 12}, "size_ne_sw"),
+            "se": ({"relx": 1, "rely": 1, "x": -12, "y": -12, "width": 12, "height": 12}, "size_nw_se"),
+        }
+        self.resize_zones: list[tk.Frame] = []
+        for edges, (placement, cursor) in zones.items():
+            zone = tk.Frame(self.root, bg=self.BG, cursor=cursor, bd=0, highlightthickness=0)
+            zone.place(**placement)
+            zone.bind("<ButtonPress-1>", lambda event, mode=edges: self._start_resize(event, mode))
+            zone.bind("<B1-Motion>", self._resize)
+            zone.bind("<ButtonRelease-1>", self._finish_geometry)
+            zone.lift()
+            self.resize_zones.append(zone)
+
     def _configure_tags(self) -> None:
-        self.text.tag_configure("page_title", font=("Malgun Gothic", 18, "bold"), spacing3=16)
-        self.text.tag_configure("heading_1", font=("Malgun Gothic", 15, "bold"), spacing1=12, spacing3=7)
-        self.text.tag_configure("heading_2", font=("Malgun Gothic", 13, "bold"), spacing1=10, spacing3=6)
-        self.text.tag_configure("heading_3", font=("Malgun Gothic", 11, "bold"), spacing1=8, spacing3=4)
+        scale = self.zoom_percent / 100
+        self.text.tag_configure("page_title", font=self.fonts["page_title"], spacing3=round(16 * scale))
+        self.text.tag_configure(
+            "heading_1", font=self.fonts["heading_1"], spacing1=round(12 * scale), spacing3=round(7 * scale)
+        )
+        self.text.tag_configure(
+            "heading_2", font=self.fonts["heading_2"], spacing1=round(10 * scale), spacing3=round(6 * scale)
+        )
+        self.text.tag_configure(
+            "heading_3", font=self.fonts["heading_3"], spacing1=round(8 * scale), spacing3=round(4 * scale)
+        )
         self.text.tag_configure("muted", foreground=self.MUTED)
         self.text.tag_configure("quote", lmargin1=16, lmargin2=16, foreground="#555451")
-        self.text.tag_configure("code", font=("Consolas", 9), background="#ebe8e4", lmargin1=8, lmargin2=8)
+        self.text.tag_configure("code", font=self.fonts["code"], background="#ebe8e4", lmargin1=8, lmargin2=8)
         self.text.tag_configure("link", foreground="#2f6f9f", underline=True)
 
     def _bind_window_actions(self) -> None:
@@ -442,11 +545,39 @@ class WeeklyWidget:
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._finish_geometry)
-        self.resize_handle.bind("<ButtonPress-1>", self._start_resize)
+        self.resize_handle.bind("<ButtonPress-1>", lambda event: self._start_resize(event, "se"))
         self.resize_handle.bind("<B1-Motion>", self._resize)
         self.resize_handle.bind("<ButtonRelease-1>", self._finish_geometry)
         self.root.bind("<Configure>", self._schedule_geometry_save)
         self.root.bind("<Escape>", lambda _: self.close())
+        for sequence in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
+            self.root.bind_all(sequence, self.zoom_in)
+        for sequence in ("<Control-minus>", "<Control-KP_Subtract>"):
+            self.root.bind_all(sequence, self.zoom_out)
+        for sequence in ("<Control-Key-0>", "<Control-KP_0>"):
+            self.root.bind_all(sequence, self.reset_zoom)
+
+    def _apply_zoom(self, zoom_percent: int) -> str:
+        new_zoom = clamp_zoom(zoom_percent)
+        if new_zoom == self.zoom_percent:
+            return "break"
+        self.zoom_percent = new_zoom
+        self.config.zoom_percent = new_zoom
+        for name, (_, base_size, _) in self.font_specs.items():
+            self.fonts[name].configure(size=scaled_font_size(base_size, new_zoom))
+        self._configure_tags()
+        self.status_label.configure(text=f"확대 {new_zoom}%")
+        self._schedule_geometry_save()
+        return "break"
+
+    def zoom_in(self, _: tk.Event | None = None) -> str:
+        return self._apply_zoom(self.zoom_percent + ZOOM_STEP)
+
+    def zoom_out(self, _: tk.Event | None = None) -> str:
+        return self._apply_zoom(self.zoom_percent - ZOOM_STEP)
+
+    def reset_zoom(self, _: tk.Event | None = None) -> str:
+        return self._apply_zoom(100)
 
     def _start_drag(self, event: tk.Event) -> None:
         self.drag_origin = (event.x_root, event.y_root, self.root.winfo_x(), self.root.winfo_y())
@@ -457,16 +588,39 @@ class WeeklyWidget:
         sx, sy, wx, wy = self.drag_origin
         self.root.geometry(f"+{wx + event.x_root - sx}+{wy + event.y_root - sy}")
 
-    def _start_resize(self, event: tk.Event) -> None:
-        self.resize_origin = (event.x_root, event.y_root, self.root.winfo_width(), self.root.winfo_height())
+    def _start_resize(self, event: tk.Event, edges: str = "se") -> str:
+        self.resize_origin = (
+            event.x_root,
+            event.y_root,
+            self.root.winfo_x(),
+            self.root.winfo_y(),
+            self.root.winfo_width(),
+            self.root.winfo_height(),
+            edges,
+        )
+        return "break"
 
     def _resize(self, event: tk.Event) -> None:
         if not self.resize_origin:
             return
-        sx, sy, width, height = self.resize_origin
-        new_width = max(320, width + event.x_root - sx)
-        new_height = max(360, height + event.y_root - sy)
-        self.root.geometry(f"{new_width}x{new_height}")
+        sx, sy, window_x, window_y, width, height, edges = self.resize_origin
+        dx = event.x_root - sx
+        dy = event.y_root - sy
+        new_x, new_y = window_x, window_y
+        new_width, new_height = width, height
+
+        if "e" in edges:
+            new_width = max(320, width + dx)
+        if "s" in edges:
+            new_height = max(360, height + dy)
+        if "w" in edges:
+            new_width = max(320, width - dx)
+            new_x = window_x + width - new_width
+        if "n" in edges:
+            new_height = max(360, height - dy)
+            new_y = window_y + height - new_height
+
+        self.root.geometry(f"{new_width}x{new_height}+{new_x}+{new_y}")
 
     def _finish_geometry(self, _: tk.Event | None = None) -> None:
         self.drag_origin = None

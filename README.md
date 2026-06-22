@@ -10,6 +10,9 @@ Notion `Weekly Journal` 데이터베이스에서 생성 시각이 가장 최신�
 - `to_do` 체크박스를 위젯에서 바로 수정하고 Notion에 저장
 - 연필 버튼으로 전체 페이지를 Notion에서 편집
 - 창 위치와 크기 자동 기억
+- 고해상도 DPI 렌더링과 `Ctrl` + `+`/`-` 글자 확대·축소 (`Ctrl` + `0` 초기화)
+- 위젯 전체 배경색 `#FFFEFB`
+- 창의 모든 변과 모서리를 드래그하여 크기 조절
 - 외부 Python 패키지 및 유료 프로그램 불필요
 
 ## 최초 설정
@@ -32,17 +35,19 @@ Notion `Weekly Journal` 데이터베이스에서 생성 시각이 가장 최신�
 
 ## Windows 시작 시 자동 실행
 
-PowerShell에서 다음을 한 번 실행합니다.
+PowerShell 실행 정책을 변경하지 않고 다음 명령을 한 번 실행합니다.
 
-```powershell
-.\install_startup.ps1
+```text
+.\install_startup.cmd
 ```
 
 자동 실행을 해제하려면 다음을 실행합니다.
 
-```powershell
-.\uninstall_startup.ps1
+```text
+.\uninstall_startup.cmd
 ```
+
+`.ps1` 파일은 PowerShell 실행 정책에 따라 차단될 수 있으므로 `.cmd` 설치 방식을 권장합니다.
 
 ## 개발 확인
 
