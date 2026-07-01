@@ -24,6 +24,9 @@ from tkinter import messagebox, ttk
 APP_NAME = "Notion Weekly Widget"
 NOTION_VERSION = "2025-09-03"
 DEFAULT_DATABASE_ID = "38798bc8caef804ba60ae106d578d3dc"
+APP_DIR = Path(__file__).resolve().parent
+APP_ICON_PNG = APP_DIR / "assets" / "icon.png"
+APP_ICON_ICO = APP_DIR / "assets" / "icon.ico"
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / "NotionWeeklyWidget"
 CONFIG_PATH = CONFIG_DIR / "config.json"
 WIDGET_BG = "#FFFEFB"
@@ -53,6 +56,30 @@ NOTION_BACKGROUND_COLORS = {
     "red_background": "#FFE2DD",
 }
 DEFAULT_CALLOUT_BACKGROUND = "#F1F1EF"
+APP_USER_MODEL_ID = "NotionWeeklyWidget.DesktopWidget"
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+GA_ROOT = 2
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x00000010
+WM_SETICON = 0x0080
+ICON_SMALL = 0
+ICON_BIG = 1
+
+
+def set_windows_app_user_model_id() -> None:
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except (AttributeError, OSError):
+        pass
 
 
 def enable_high_dpi_awareness() -> None:
@@ -85,6 +112,7 @@ def toggle_starts_expanded(toggle_depth: int) -> bool:
 
 
 enable_high_dpi_awareness()
+set_windows_app_user_model_id()
 
 
 def normalize_notion_id(value: str) -> str:
@@ -440,6 +468,9 @@ class WeeklyWidget:
         self.root = tk.Tk()
         self._configure_dpi()
         self.root.title(APP_NAME)
+        self.app_icon: tk.PhotoImage | None = None
+        self.windows_icon_handles: list[int] = []
+        self._configure_window_icon()
         self.root.geometry(self.config.geometry)
         self.root.minsize(320, 360)
         self.root.resizable(True, True)
@@ -452,6 +483,7 @@ class WeeklyWidget:
         self.save_job: str | None = None
         self.drag_origin: tuple[int, int, int, int] | None = None
         self.resize_origin: tuple[int, int, int, int, int, int, str] | None = None
+        self.keep_front_while_active = False
         self._closing = False
         self.zoom_percent = clamp_zoom(self.config.zoom_percent)
         self.annotation_fonts: dict[tuple[Any, ...], tkfont.Font] = {}
@@ -465,6 +497,7 @@ class WeeklyWidget:
         self._build_resize_zones()
         self._configure_tags()
         self._bind_window_actions()
+        self.root.after(50, self._show_in_taskbar)
         self.root.after(400, self._lower_to_desktop)
         self.root.after(250, self._initial_load)
 
@@ -476,6 +509,116 @@ class WeeklyWidget:
             except (AttributeError, OSError):
                 pass
         self.root.tk.call("tk", "scaling", dpi / 72.0)
+
+    def _configure_window_icon(self) -> None:
+        if APP_ICON_PNG.exists():
+            try:
+                icon_data = base64.b64encode(APP_ICON_PNG.read_bytes()).decode("ascii")
+                self.app_icon = tk.PhotoImage(data=icon_data, format="png", master=self.root)
+                self.root.iconphoto(True, self.app_icon)
+            except (OSError, tk.TclError):
+                self.app_icon = None
+        if APP_ICON_ICO.exists():
+            try:
+                self.root.iconbitmap(default=str(APP_ICON_ICO))
+            except tk.TclError:
+                pass
+
+    def _show_in_taskbar(self) -> None:
+        if os.name != "nt" or self._closing:
+            return
+        try:
+            self.root.update_idletasks()
+            hwnd = self._windows_toplevel_hwnd()
+            self._set_windows_taskbar_icon(hwnd)
+            user32 = ctypes.windll.user32
+            get_window_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+            set_window_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            style = get_window_long(hwnd, GWL_EXSTYLE)
+            style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+            set_window_long(hwnd, GWL_EXSTYLE, style)
+            user32.SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            self.root.withdraw()
+            self.root.after(10, self.root.deiconify)
+        except Exception:
+            pass
+
+    def _set_windows_taskbar_icon(self, hwnd: int) -> None:
+        if not APP_ICON_ICO.exists() or self.windows_icon_handles:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            load_image = user32.LoadImageW
+            load_image.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            load_image.restype = wintypes.HANDLE
+            send_message = user32.SendMessageW
+            send_message.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            send_message.restype = wintypes.LPARAM
+            for icon_kind, size in ((ICON_BIG, 32), (ICON_SMALL, 16)):
+                handle = load_image(None, str(APP_ICON_ICO), IMAGE_ICON, size, size, LR_LOADFROMFILE)
+                if handle:
+                    send_message(hwnd, WM_SETICON, icon_kind, handle)
+                    self.windows_icon_handles.append(handle)
+        except Exception:
+            pass
+
+    def _destroy_windows_taskbar_icons(self) -> None:
+        if os.name != "nt" or not self.windows_icon_handles:
+            return
+        try:
+            destroy_icon = ctypes.windll.user32.DestroyIcon
+            destroy_icon.argtypes = [wintypes.HICON]
+            destroy_icon.restype = wintypes.BOOL
+            for handle in self.windows_icon_handles:
+                destroy_icon(handle)
+        except Exception:
+            pass
+        self.windows_icon_handles.clear()
+
+    def _windows_toplevel_hwnd(self) -> int:
+        hwnd = self.root.winfo_id()
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        parent = user32.GetParent(hwnd)
+        return parent or hwnd
+
+    def _is_windows_foreground(self) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            foreground = user32.GetForegroundWindow()
+            hwnd = self._windows_toplevel_hwnd()
+            if foreground == hwnd:
+                return True
+            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            user32.GetAncestor.restype = wintypes.HWND
+            return user32.GetAncestor(foreground, GA_ROOT) == hwnd
+        except Exception:
+            return False
+
+    def _mark_active_window(self, _: tk.Event | None = None) -> None:
+        self.keep_front_while_active = True
+
+    def _mark_inactive_window(self, _: tk.Event | None = None) -> None:
+        self.keep_front_while_active = False
 
     def _create_fonts(self) -> None:
         defaults = ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont")
@@ -712,6 +855,8 @@ class WeeklyWidget:
         self.resize_handle.bind("<B1-Motion>", self._resize)
         self.resize_handle.bind("<ButtonRelease-1>", self._finish_geometry)
         self.root.bind("<Configure>", self._schedule_geometry_save)
+        self.root.bind("<FocusIn>", self._mark_active_window, add="+")
+        self.root.bind("<FocusOut>", self._mark_inactive_window, add="+")
         self.root.bind("<Escape>", lambda _: self.close())
         for sequence in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
             self.root.bind_all(sequence, self.zoom_in)
@@ -811,11 +956,17 @@ class WeeklyWidget:
         if self._closing:
             return
         try:
-            hwnd = self.root.winfo_id()
+            if os.name == "nt":
+                if self.keep_front_while_active or self._is_windows_foreground():
+                    return
+                hwnd = self._windows_toplevel_hwnd()
+            else:
+                hwnd = self.root.winfo_id()
             ctypes.windll.user32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0013)
         except Exception:
             pass
-        self.root.after(2000, self._lower_to_desktop)
+        finally:
+            self.root.after(2000, self._lower_to_desktop)
 
     def _initial_load(self) -> None:
         if not self.config.token:
@@ -1089,7 +1240,10 @@ class WeeklyWidget:
         except Exception:
             pass
         self.executor.shutdown(wait=False, cancel_futures=True)
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        finally:
+            self._destroy_windows_taskbar_icons()
 
     def run(self) -> None:
         self.root.mainloop()
